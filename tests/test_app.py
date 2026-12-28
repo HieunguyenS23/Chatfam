@@ -1,6 +1,8 @@
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -23,7 +25,16 @@ class _FakeResp:
 class VoiceCompanionTests(unittest.TestCase):
     def setUp(self):
         voice_app._RATE_BUCKETS.clear()
+        self.tmpdir = tempfile.mkdtemp(prefix="chatfam_test_")
+        self.db_path = os.path.join(self.tmpdir, "test_chatfam.db")
+        with patch.dict(os.environ, {"VERCEL": ""}, clear=False):
+            self.store = voice_app.FamilyStore(db_url="", sqlite_path=self.db_path)
+        voice_app.app.config["STORE_OVERRIDE"] = self.store
         self.client = voice_app.app.test_client()
+
+    def tearDown(self):
+        voice_app.app.config.pop("STORE_OVERRIDE", None)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_index_dom_integrity_and_security_headers(self):
         resp = self.client.get("/")
@@ -31,8 +42,11 @@ class VoiceCompanionTests(unittest.TestCase):
         html = resp.get_data(as_text=True)
         self.assertIn("Chú Nhị", html)
         self.assertIn("Cô Mỹ", html)
-        self.assertIn('apple-mobile-web-app-capable', html)
-        self.assertIn('playsinline', html)
+        self.assertIn("apple-mobile-web-app-capable", html)
+        self.assertIn("playsinline", html)
+        self.assertIn("cfgChuNhiHealth", html)
+        self.assertIn("cfgCoMyHealth", html)
+        self.assertIn("familyTranscriptsList", html)
 
         # Verify every getElementById in static/app.js exists in index.html
         with open(os.path.join(PROJECT_DIR, "static", "app.js"), encoding="utf-8") as fh:
@@ -62,7 +76,127 @@ class VoiceCompanionTests(unittest.TestCase):
                 headers={"Origin": "http://localhost"},
             )
             self.assertEqual(ok.status_code, 200)
-            self.assertTrue(ok.get_json()["ok"])
+            payload = ok.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["serverStorage"])
+            self.assertIn("cf_family_auth=", ok.headers.get("Set-Cookie", ""))
+
+    def test_family_profile_requires_pin_and_persists_parent_info(self):
+        unauth = self.client.get("/api/family/profile", headers={"Origin": "http://localhost"})
+        self.assertEqual(unauth.status_code, 401)
+
+        with patch.dict(os.environ, {"FAMILY_PIN": "2468"}):
+            pin_resp = self.client.post(
+                "/api/family/verify-pin",
+                json={"pin": "2468"},
+                headers={"Origin": "http://localhost"},
+            )
+            self.assertEqual(pin_resp.status_code, 200)
+
+        save_resp = self.client.post(
+            "/api/family/profile",
+            json={
+                "voice": "Aoede",
+                "speedMode": "slow",
+                "childName": "Hiếu",
+                "childPhone": "0901234567",
+                "chuNhiAge": "62 tuổi (1964)",
+                "chuNhiHealth": "Huyết áp nhẹ, uống thuốc 7h sáng",
+                "chuNhiNotes": "Chú thích uống trà sáng và xem thời sự",
+                "coMyAge": "60 tuổi (1966)",
+                "coMyHealth": "Đau khớp gối nhẹ khi trời lạnh",
+                "coMyNotes": "Cô thích trồng lan và nấu canh chua",
+                "dailyReminders": "Nhắc chú uống thuốc huyết áp lúc 7h sáng",
+            },
+            headers={"Origin": "http://localhost"},
+        )
+        self.assertEqual(save_resp.status_code, 200)
+        saved = save_resp.get_json()
+        self.assertTrue(saved["ok"])
+        self.assertTrue(saved["serverStorage"])
+        self.assertEqual(saved["profile"]["chuNhiHealth"], "Huyết áp nhẹ, uống thuốc 7h sáng")
+        self.assertEqual(saved["profile"]["coMyHealth"], "Đau khớp gối nhẹ khi trời lạnh")
+
+        fetch_resp = self.client.get("/api/family/profile", headers={"Origin": "http://localhost"})
+        self.assertEqual(fetch_resp.status_code, 200)
+        fetched = fetch_resp.get_json()["profile"]
+        self.assertEqual(fetched["chuNhiAge"], "62 tuổi (1964)")
+        self.assertEqual(fetched["coMyNotes"], "Cô thích trồng lan và nấu canh chua")
+
+    def test_transcript_autosave_list_delete_and_memory_injection(self):
+        # Auto-saving transcript works from an active session without requiring PIN
+        post_tr = self.client.post(
+            "/api/family/transcripts",
+            json={
+                "sessionUid": "sess_chu_nhi_01",
+                "speaker": "chu_nhi",
+                "title": "Chú Nhị kể chuyện buổi sáng",
+                "summary": "Chú đã uống thuốc huyết áp và đi bộ công viên.",
+                "turns": [
+                    {"role": "user", "text": "Sáng nay chú uống thuốc huyết áp rồi con ạ.", "ts": 1700000001},
+                    {"role": "assistant", "text": "Dạ tốt quá chú Nhị ơi, chú nhớ uống thêm nước ấm nhé.", "ts": 1700000005},
+                ],
+                "startedAt": 1700000000,
+            },
+            headers={"Origin": "http://localhost"},
+        )
+        self.assertEqual(post_tr.status_code, 200)
+        self.assertTrue(post_tr.get_json()["ok"])
+
+        # Reading or deleting saved transcripts requires Family PIN
+        unauth_list = self.client.get("/api/family/transcripts", headers={"Origin": "http://localhost"})
+        self.assertEqual(unauth_list.status_code, 401)
+        unauth_del = self.client.delete("/api/family/transcripts/sess_chu_nhi_01", headers={"Origin": "http://localhost"})
+        self.assertEqual(unauth_del.status_code, 401)
+
+        with patch.dict(os.environ, {"FAMILY_PIN": "2468"}):
+            self.client.post(
+                "/api/family/verify-pin",
+                json={"pin": "2468"},
+                headers={"Origin": "http://localhost"},
+            )
+
+        listed = self.client.get("/api/family/transcripts", headers={"Origin": "http://localhost"})
+        self.assertEqual(listed.status_code, 200)
+        items = listed.get_json()["transcripts"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["sessionUid"], "sess_chu_nhi_01")
+        self.assertEqual(len(items[0]["turns"]), 2)
+
+        # Verify live session injects server-stored transcript memory + parent health profile
+        calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            calls.append((url, headers, json))
+            if url.endswith("/v1beta/interactions"):
+                return _FakeResp(200, {"id": "inter_mem_01"})
+            if url.endswith("/v1beta/interactions/inter_mem_01/auth_tokens"):
+                return _FakeResp(200, {"auth_token": "auth_tokens/ephemeral_mem"})
+            return _FakeResp(404, {})
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test_secret_api_key_value_123"}), patch.object(
+            voice_app.requests, "post", side_effect=fake_post
+        ):
+            r = self.client.post(
+                "/api/live/session",
+                json={
+                    "speaker": "chu_nhi",
+                    "chuNhiHealth": "Huyết áp nhẹ, uống thuốc 7h sáng",
+                    "coMyHealth": "Đau khớp gối nhẹ",
+                },
+                headers={"Origin": "http://localhost"},
+            )
+        self.assertEqual(r.status_code, 200)
+        prompt = calls[0][2]["system_instruction"]
+        self.assertIn("Huyết áp nhẹ, uống thuốc 7h sáng", prompt)
+        self.assertIn("Đau khớp gối nhẹ", prompt)
+        self.assertIn("Chú đã uống thuốc huyết áp và đi bộ công viên.", prompt)
+
+        # Delete saved transcript
+        del_resp = self.client.delete("/api/family/transcripts/sess_chu_nhi_01", headers={"Origin": "http://localhost"})
+        self.assertEqual(del_resp.status_code, 200)
+        after_del = self.client.get("/api/family/transcripts", headers={"Origin": "http://localhost"}).get_json()["transcripts"]
+        self.assertEqual(len(after_del), 0)
 
     def test_live_session_mints_ephemeral_token_and_personalizes_prompt(self):
         calls = []
@@ -84,8 +218,14 @@ class VoiceCompanionTests(unittest.TestCase):
                     "speaker": "chu_nhi",
                     "voice": "Fola",
                     "speedMode": "slow",
+                    "chuNhiAge": "61 tuổi",
+                    "chuNhiHealth": "Tiểu đường nhẹ, hạn chế đồ ngọt",
                     "chuNhiNotes": "Chú thích uống trà sáng",
+                    "coMyAge": "59 tuổi",
+                    "coMyHealth": "Hay mất ngủ nhẹ",
+                    "coMyNotes": "Cô thích chăm vườn rau",
                     "childName": "Hiếu",
+                    "recentMemory": "- Hôm qua chú Nhị kể đã tỉa cây mai ngoài sân.",
                 },
                 headers={"Origin": "http://localhost"},
             )
@@ -106,10 +246,14 @@ class VoiceCompanionTests(unittest.TestCase):
         self.assertEqual(create_body["generation_config"]["thinking_level"], "minimal")
         self.assertIsInstance(create_body["generation_config"]["speech_config"], list)
         self.assertEqual(create_body["generation_config"]["speech_config"][0]["language"], "vi-VN")
-        self.assertIn("Nguyễn Kim Nhĩ", create_body["system_instruction"])
-        self.assertIn("chú Nhị", create_body["system_instruction"])
-        self.assertIn("Chú thích uống trà sáng", create_body["system_instruction"])
-        self.assertIn("OTP", create_body["system_instruction"])
+        prompt = create_body["system_instruction"]
+        self.assertIn("Nguyễn Kim Nhĩ", prompt)
+        self.assertIn("chú Nhị", prompt)
+        self.assertIn("Tiểu đường nhẹ, hạn chế đồ ngọt", prompt)
+        self.assertIn("Chú thích uống trà sáng", prompt)
+        self.assertIn("Hay mất ngủ nhẹ", prompt)
+        self.assertIn("tỉa cây mai ngoài sân", prompt)
+        self.assertIn("OTP", prompt)
 
     def test_cross_origin_rejected(self):
         r = self.client.post(

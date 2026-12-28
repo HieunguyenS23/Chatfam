@@ -14,22 +14,22 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=1" />
+  <link rel="stylesheet" href="/static/style.css?v=2" />
 </head>
 <body>
   <main class="app-shell">
-    <!-- Top Bar: Warm Greeting + Discreet Family Setup Button -->
+    <!-- Top Bar: Warm Greeting + Discreet Family Profile Button -->
     <header class="top-header">
       <div class="greeting-block">
         <p id="greetingSub" class="greeting-sub">Dạ con kính chào</p>
         <h1 id="greetingTitle" class="greeting-title">Chú Nhị &amp; Cô Mỹ</h1>
       </div>
-      <button id="btnOpenFamily" class="family-gear-btn" type="button" aria-label="Cài đặt dành cho con cháu">
+      <button id="btnOpenFamily" class="family-gear-btn" type="button" aria-label="Hồ sơ và cài đặt dành cho gia đình">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
         </svg>
-        <span>Gia đình</span>
+        <span>Hồ sơ</span>
       </button>
     </header>
 
@@ -40,14 +40,14 @@
       <button class="speaker-pill" data-speaker="co_my" type="button" role="radio" aria-checked="false">Cô Mỹ</button>
     </div>
 
-    <!-- Centerpiece: ONE Giant Tap-to-Talk Orb -->
+    <!-- Centerpiece: ONE Giant Tap-to-Talk Orb + Full-Turn Clear Transcript -->
     <section class="voice-stage" aria-live="polite">
       <div id="orbWrap" class="orb-wrap">
         <span class="orb-ring orb-ring-1" aria-hidden="true"></span>
         <span class="orb-ring orb-ring-2" aria-hidden="true"></span>
         <button id="btnTalk" class="talk-orb" type="button" aria-label="Bấm để bắt đầu trò chuyện bằng giọng nói">
           <span id="orbIconMic" class="orb-icon" aria-hidden="true">
-            <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
               <rect x="9" y="2" width="6" height="12" rx="3"/>
               <path d="M5 10a7 7 0 0 0 14 0"/>
               <line x1="12" y1="17" x2="12" y2="21"/>
@@ -55,7 +55,7 @@
             </svg>
           </span>
           <span id="orbIconStop" class="orb-icon hidden" aria-hidden="true">
-            <svg width="46" height="46" viewBox="0 0 24 24" fill="currentColor">
+            <svg width="42" height="42" viewBox="0 0 24 24" fill="currentColor">
               <rect x="5" y="5" width="14" height="14" rx="3"/>
             </svg>
           </span>
@@ -70,9 +70,16 @@
 
       <div id="errorBanner" class="error-banner hidden" role="alert"></div>
 
-      <!-- Large High-Contrast Live Subtitles -->
+      <!-- Full-Turn High-Contrast Live Transcript Card (Never Clipped Mid-Sentence) -->
       <div id="captionCard" class="caption-card">
-        <div id="captionRole" class="caption-role">Gợi ý</div>
+        <div id="captionPrevWrap" class="caption-prev hidden">
+          <span id="captionPrevRole" class="caption-prev-role">Chú cô vừa nói:</span>
+          <span id="captionPrevText" class="caption-prev-text"></span>
+        </div>
+        <div class="caption-head-row">
+          <div id="captionRole" class="caption-role">Gợi ý</div>
+          <span id="captionSavedPill" class="caption-saved-pill hidden">Đã lưu vào hồ sơ</span>
+        </div>
         <p id="captionText" class="caption-text">
           Chú Nhị, cô Mỹ chỉ cần bấm vào nút xanh ở trên 1 lần, rồi nói chuyện tự nhiên như gọi điện thoại ạ.
         </p>
@@ -93,70 +100,120 @@
   <!-- Hidden Audio Element for iOS Safari WebRTC Playback -->
   <audio id="remoteAudio" autoplay playsinline></audio>
 
-  <!-- Family Settings Modal (PIN-Protected so Parents Never Open by Accident) -->
+  <!-- Family Profile & Saved Transcripts Modal (PIN-Protected) -->
   <div id="familyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="familyModalTitle">
-    <div class="modal-card">
+    <div class="modal-card modal-card-wide">
       <div class="modal-head">
-        <h2 id="familyModalTitle" class="modal-title">Cài Đặt Gia Đình</h2>
+        <h2 id="familyModalTitle" class="modal-title">Hồ Sơ Ba Mẹ &amp; Nhật Ký</h2>
         <button id="btnCloseFamily" class="modal-close" type="button" aria-label="Đóng">&times;</button>
       </div>
 
       <!-- Step 1: PIN Unlock -->
       <form id="familyPinForm" class="pin-box">
-        <p class="modal-hint">Dành cho con cháu tùy chỉnh ghi chú, giọng nói và số điện thoại liên hệ.</p>
+        <p class="modal-hint">Dành cho con cháu cập nhật tình trạng sức khỏe, thông tin cá nhân của chú Nhị &amp; cô Mỹ và xem lại nhật ký trò chuyện.</p>
         <label class="field-label" for="familyPinInput">Nhập mã PIN (mặc định: 1234)</label>
         <input id="familyPinInput" class="field-input" type="password" inputmode="numeric" maxlength="12" placeholder="Nhập mã PIN..." autocomplete="off" required />
         <div id="familyPinError" class="modal-error hidden" role="alert"></div>
-        <button id="btnVerifyPin" class="primary-btn" type="submit">Mở cài đặt</button>
+        <button id="btnVerifyPin" class="primary-btn" type="submit">Mở hồ sơ</button>
       </form>
 
-      <!-- Step 2: Unlocked Family Preferences -->
-      <form id="familySettingsForm" class="settings-form hidden">
-        <div class="field-group">
-          <label class="field-label" for="cfgChildName">Tên con (để AI nhắc khi cần)</label>
-          <input id="cfgChildName" class="field-input" type="text" maxlength="40" placeholder="VD: Hiếu" />
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="cfgChildPhone">Số điện thoại gọi nhanh ("Gọi cho con")</label>
-          <input id="cfgChildPhone" class="field-input" type="tel" maxlength="20" placeholder="VD: 0912345678" />
-        </div>
-        <div class="field-row-2">
-          <div class="field-group">
-            <label class="field-label" for="cfgVoice">Giọng nói AI</label>
-            <select id="cfgVoice" class="field-input"></select>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="cfgSpeed">Tốc độ trò chuyện</label>
-            <select id="cfgSpeed" class="field-input">
-              <option value="slow">Chậm rãi, rõ chữ (Khuyên dùng)</option>
-              <option value="normal">Tự nhiên bình thường</option>
-            </select>
-          </div>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="cfgChuNhiNotes">Ghi chú về Chú Nhị (Nguyễn Kim Nhĩ)</label>
-          <textarea id="cfgChuNhiNotes" class="field-input" rows="2" maxlength="400" placeholder="VD: Chú thích uống trà sáng, trồng cây cảnh, xem bóng đá..."></textarea>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="cfgCoMyNotes">Ghi chú về Cô Mỹ (Phan Thị Mỹ)</label>
-          <textarea id="cfgCoMyNotes" class="field-input" rows="2" maxlength="400" placeholder="VD: Cô thích nấu ăn, nghe nhạc trữ tình, hay đi bộ buổi sáng..."></textarea>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="cfgReminders">Nhắc nhở nhẹ nhàng hàng ngày</label>
-          <textarea id="cfgReminders" class="field-input" rows="2" maxlength="400" placeholder="VD: Nhắc uống đủ nước ấm, nghỉ trưa, không nghe máy lạ hỏi mã OTP..."></textarea>
+      <!-- Step 2: Unlocked Family Tabs -->
+      <div id="familyUnlockedWrap" class="hidden">
+        <div class="family-tabs" role="tablist" aria-label="Mục hồ sơ gia đình">
+          <button id="tabBtnProfile" class="family-tab-btn is-active" type="button" role="tab" aria-selected="true">Hồ sơ Ba Mẹ</button>
+          <button id="tabBtnTranscripts" class="family-tab-btn" type="button" role="tab" aria-selected="false">
+            Nhật ký đã lưu (<span id="familyTranscriptCount">0</span>)
+          </button>
         </div>
 
-        <div class="ios-guide-box">
-          <strong>Mẹo cài 1 chạm lên iPhone của ba mẹ:</strong>
-          <p>Mở trang này bằng <strong>Safari</strong> → bấm nút <strong>Chia sẻ</strong> (ô vuông mũi tên lên ở dưới) → chọn <strong>Thêm vào Màn hình chính</strong> → bấm <strong>Thêm</strong>.</p>
-        </div>
+        <!-- Tab 1: Structured Parent Profiles -->
+        <form id="familySettingsForm" class="settings-form">
+          <div class="profile-section">
+            <h3 class="profile-section-title">Chú Nhị — Nguyễn Kim Nhĩ</h3>
+            <div class="field-group">
+              <label class="field-label" for="cfgChuNhiAge">Tuổi / Năm sinh</label>
+              <input id="cfgChuNhiAge" class="field-input" type="text" maxlength="30" placeholder="VD: 60 tuổi (sinh năm 1966)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfgChuNhiHealth">Tình trạng sức khỏe, bệnh nền, thuốc men</label>
+              <textarea id="cfgChuNhiHealth" class="field-input" rows="2" maxlength="500" placeholder="VD: Huyết áp hơi cao, uống thuốc sáng 7h, hay đau mỏi gối khi trở trời..."></textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfgChuNhiNotes">Thông tin cá nhân &amp; sở thích</label>
+              <textarea id="cfgChuNhiNotes" class="field-input" rows="2" maxlength="500" placeholder="VD: Thích uống trà sáng, chăm cây cảnh, xem thời sự & bóng đá..."></textarea>
+            </div>
+          </div>
 
-        <div id="familySaveStatus" class="modal-ok hidden" role="status"></div>
-        <button id="btnSaveFamily" class="primary-btn" type="submit">Lưu cài đặt gia đình</button>
-      </form>
+          <div class="profile-section">
+            <h3 class="profile-section-title">Cô Mỹ — Phan Thị Mỹ</h3>
+            <div class="field-group">
+              <label class="field-label" for="cfgCoMyAge">Tuổi / Năm sinh</label>
+              <input id="cfgCoMyAge" class="field-input" type="text" maxlength="30" placeholder="VD: 60 tuổi (sinh năm 1966)" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfgCoMyHealth">Tình trạng sức khỏe, bệnh nền, thuốc men</label>
+              <textarea id="cfgCoMyHealth" class="field-input" rows="2" maxlength="500" placeholder="VD: Khó ngủ buổi tối, đang kiêng đồ ngọt / mặn, uống canxi buổi sáng..."></textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfgCoMyNotes">Thông tin cá nhân &amp; sở thích</label>
+              <textarea id="cfgCoMyNotes" class="field-input" rows="2" maxlength="500" placeholder="VD: Thích nấu ăn, đi bộ buổi sáng, nghe nhạc trữ tình, hay hỏi công thức món ngon..."></textarea>
+            </div>
+          </div>
+
+          <div class="profile-section">
+            <h3 class="profile-section-title">Gia đình, Nhắc nhở &amp; Giọng nói</h3>
+            <div class="field-row-2">
+              <div class="field-group">
+                <label class="field-label" for="cfgChildName">Tên con</label>
+                <input id="cfgChildName" class="field-input" type="text" maxlength="40" placeholder="VD: Hiếu" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfgChildPhone">SĐT gọi nhanh</label>
+                <input id="cfgChildPhone" class="field-input" type="tel" maxlength="20" placeholder="VD: 0912345678" />
+              </div>
+            </div>
+            <div class="field-row-2">
+              <div class="field-group">
+                <label class="field-label" for="cfgVoice">Giọng nói AI</label>
+                <select id="cfgVoice" class="field-input"></select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfgSpeed">Tốc độ nói</label>
+                <select id="cfgSpeed" class="field-input">
+                  <option value="slow">Chậm rãi, rõ chữ (Khuyên dùng)</option>
+                  <option value="normal">Tự nhiên bình thường</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfgReminders">Nhắc nhở nhẹ nhàng hàng ngày</label>
+              <textarea id="cfgReminders" class="field-input" rows="2" maxlength="500" placeholder="VD: Nhắc uống nước ấm, đo huyết áp, nghỉ trưa, cảnh giác cuộc gọi lạ..."></textarea>
+            </div>
+          </div>
+
+          <div class="ios-guide-box">
+            <strong>Mẹo cài 1 chạm lên iPhone của ba mẹ:</strong>
+            <p>Mở trang này bằng <strong>Safari</strong> → bấm nút <strong>Chia sẻ</strong> (ô vuông mũi tên lên) → chọn <strong>Thêm vào Màn hình chính</strong> → bấm <strong>Thêm</strong>.</p>
+          </div>
+
+          <div id="familySaveStatus" class="modal-ok hidden" role="status"></div>
+          <button id="btnSaveFamily" class="primary-btn" type="submit">Lưu hồ sơ ba mẹ</button>
+        </form>
+
+        <!-- Tab 2: Saved Conversation Transcripts -->
+        <div id="familyTranscriptsPane" class="transcripts-pane hidden">
+          <div class="transcripts-head-bar">
+            <p class="modal-hint" style="margin:0;">
+              Nội dung trò chuyện chính được tự động lưu vào hồ sơ sau mỗi lượt nói để gia đình theo dõi và giúp AI nhớ ngữ cảnh lần sau.
+            </p>
+            <button id="btnClearAllTranscripts" class="danger-outline-btn" type="button">Xóa tất cả</button>
+          </div>
+          <div id="familyTranscriptsList" class="transcripts-list"></div>
+        </div>
+      </div>
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=1"></script>
+  <script type="module" src="/static/app.js?v=2"></script>
 </body>
 </html>
