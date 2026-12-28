@@ -1,0 +1,19 @@
+{
+  "name": "Trò Chuyện Cùng Con — Chú Nhị & Cô Mỹ",
+  "short_name": "Chuyện Trò",
+  "description": "Trò chuyện trực tiếp bằng giọng nói tiếng Việt dành cho chú Nhị & cô Mỹ",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FAF6F0",
+  "theme_color": "#FAF6F0",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
