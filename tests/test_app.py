@@ -350,6 +350,31 @@ class VoiceCompanionTests(unittest.TestCase):
         self.assertEqual(mem_get.status_code, 200)
         self.assertEqual(len(mem_get.get_json()["memory"]["facts"]), 2)
 
+    def test_memory_consolidation_fallback_when_ai_api_fails(self):
+        def failing_post(url, headers=None, json=None, timeout=None):
+            return _FakeResp(503, {"error": {"message": "temporarily unavailable"}})
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test_secret_api_key_value_123"}), patch.object(
+            voice_app.requests, "post", side_effect=failing_post
+        ):
+            r = self.client.post(
+                "/api/family/memory/consolidate",
+                json={
+                    "sessionUid": "sess_fb_01",
+                    "speaker": "chu_nhi",
+                    "turns": [
+                        {"role": "user", "speakerLabel": "Chú Nhị", "text": "Sáng nay chú ăn phở bò tái nạm rất ngon."}
+                    ],
+                },
+                headers={"Origin": "http://localhost"},
+            )
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["aiUsed"])
+        self.assertEqual(data["newFactsCount"], 1)
+        self.assertIn("phở bò tái nạm", data["memory"]["facts"][0]["fact"])
+
     def test_cross_origin_rejected(self):
         r = self.client.post(
             "/api/live/session",

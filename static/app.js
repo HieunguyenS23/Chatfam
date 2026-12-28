@@ -97,7 +97,9 @@ const state = {
     updatedAt: 0,
   },
   memoryConsolidating: false,
+  pendingConsolidationPromise: null,
   lastConsolidatedTurnCount: 0,
+  transcriptStreams: new Map(), // transcript_id -> { role, finalText, interimText }
   activeSessionLog: null, // { sessionUid, speaker, title, startedAt, turns: [] }
   activeTurn: null, // { role: 'user'|'model', segments: Map<string, string>, startedAt }
   lastUserLine: "",
@@ -231,17 +233,18 @@ function buildRecentMemoryForPrompt() {
   const lines = [];
   recent.forEach((sess) => {
     const turns = Array.isArray(sess.turns) ? sess.turns : [];
-    const userLines = turns.filter((t) => t.role === "user").map((t) => t.text).slice(-4);
-    const modelLines = turns.filter((t) => t.role === "model").map((t) => t.text).slice(-2);
-    const parts = [];
-    if (sess.summary) parts.push(`Tóm tắt: ${sess.summary}`);
-    if (userLines.length) parts.push(`${getSpeakerLabel(sess.speaker)} chia sẻ: ${userLines.join(" / ")}`);
-    if (modelLines.length) parts.push(`Con đã trao đổi: ${modelLines[modelLines.length - 1]}`);
-    if (parts.length) {
-      lines.push(`- [${sess.title || formatDateTimeVi(sess.startedAt)}] ${parts.join(" | ").slice(0, 480)}`);
+    const header = sess.title || formatDateTimeVi(sess.startedAt);
+    const dialogue = [];
+    if (sess.summary) dialogue.push(`Tóm tắt: ${sess.summary}`);
+    turns.slice(-10).forEach((t) => {
+      const who = t.speakerLabel || (t.role === "user" ? getSpeakerLabel(sess.speaker) : "Con");
+      dialogue.push(`${who}: ${String(t.text || "").slice(0, 220)}`);
+    });
+    if (dialogue.length) {
+      lines.push(`- [${header}]\n  ${dialogue.join("\n  ").slice(0, 900)}`);
     }
   });
-  return lines.join("\n").slice(0, 2350);
+  return lines.join("\n").slice(0, 3400);
 }
 
 function renderGreetingAndPhone() {
@@ -358,16 +361,27 @@ function joinSegmentsText(segmentsMap) {
   return parts.join(" ").replace(/\s+([.,!?;:])/g, "$1").trim();
 }
 
-function mergeTranscriptChunk(existing, incoming, isFinal) {
+function appendFinalChunk(existing, incoming) {
   const cur = String(existing || "");
   const inc = String(incoming || "");
   if (!inc) return cur;
   if (!cur) return inc;
-  if (isFinal) return inc;
-  // If server sends cumulative text starting with existing text, replace instead of duplicating
+  // If server resends a full cumulative transcript starting with existing text, replace instead of duplicating
   if (inc.length >= cur.length && inc.startsWith(cur)) return inc;
   if (cur.endsWith(inc)) return cur;
-  return cur + inc;
+  const needSpace = !/\s$/.test(cur) && !/^[\s.,!?;:)]/.test(inc);
+  return cur + (needSpace ? " " : "") + inc;
+}
+
+function buildStreamDisplayText(stream) {
+  if (!stream) return "";
+  const fin = String(stream.finalText || "").trim();
+  const inter = String(stream.interimText || "").trim();
+  if (!fin) return inter;
+  if (!inter) return fin;
+  if (inter.startsWith(fin)) return inter;
+  if (fin.endsWith(inter)) return fin;
+  return `${fin} ${inter}`;
 }
 
 function persistActiveSessionLog() {
@@ -414,10 +428,11 @@ async function consolidateSessionMemory({ force = false, keepalive = false, logS
 
   const totalTurns = log.turns.length;
   const userTurnCount = log.turns.filter((t) => t.role === "user").length;
-  if (userTurnCount === 0) return;
+  // Only skip if there are literally no user turns AND not forcing at session end with multiple turns
+  if (userTurnCount === 0 && !(force && totalTurns >= 2)) return;
   if (!force) {
     if (state.memoryConsolidating) return;
-    // Continuously consolidate every 2+ new turns during a conversation
+    // Continuously consolidate after every 2+ new turns during a conversation
     if (totalTurns - state.lastConsolidatedTurnCount < 2) return;
   } else if (totalTurns <= state.lastConsolidatedTurnCount && !keepalive) {
     return;
@@ -436,38 +451,52 @@ async function consolidateSessionMemory({ force = false, keepalive = false, logS
     profile: state.prefs,
   };
 
-  try {
-    const resp = await fetch("/api/family/memory/consolidate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(payload),
-      keepalive: Boolean(keepalive),
-    });
-    if (keepalive) return;
-    const data = await resp.json().catch(() => null);
-    if (resp.ok && data && data.ok && data.memory) {
-      state.longTermMemory = {
-        facts: Array.isArray(data.memory.facts) ? data.memory.facts : state.longTermMemory.facts,
-        ongoingTopics: Array.isArray(data.memory.ongoingTopics) ? data.memory.ongoingTopics : state.longTermMemory.ongoingTopics,
-        updatedAt: Number(data.memory.updatedAt) || Math.floor(Date.now() / 1000),
-      };
-      saveLocalMemory();
-      if (data.sessionSummary) {
-        const idx = state.savedTranscripts.findIndex((s) => s.sessionUid === log.sessionUid);
-        if (idx >= 0) {
-          state.savedTranscripts[idx] = { ...state.savedTranscripts[idx], summary: data.sessionSummary };
-          saveLocalTranscripts();
+  const runPromise = (async () => {
+    try {
+      const resp = await fetch("/api/family/memory/consolidate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+        keepalive: Boolean(keepalive),
+      });
+      if (keepalive) return;
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data && data.ok && data.memory) {
+        state.longTermMemory = {
+          facts: Array.isArray(data.memory.facts) ? data.memory.facts : state.longTermMemory.facts,
+          ongoingTopics: Array.isArray(data.memory.ongoingTopics) ? data.memory.ongoingTopics : state.longTermMemory.ongoingTopics,
+          updatedAt: Number(data.memory.updatedAt) || Math.floor(Date.now() / 1000),
+        };
+        saveLocalMemory();
+        if (data.sessionSummary) {
+          const idx = state.savedTranscripts.findIndex((s) => s.sessionUid === log.sessionUid);
+          if (idx >= 0) {
+            state.savedTranscripts[idx] = { ...state.savedTranscripts[idx], summary: data.sessionSummary };
+            saveLocalTranscripts();
+          }
+        }
+        if (els.captionSavedPill) {
+          const totalFacts = (state.longTermMemory.facts || []).length;
+          els.captionSavedPill.textContent =
+            data.newFactsCount > 0
+              ? `Đã ghi nhớ +${data.newFactsCount} ý mới`
+              : totalFacts > 0
+              ? `Đã lưu • Nhớ ${totalFacts} ý`
+              : "Đã lưu vào hồ sơ";
+          els.captionSavedPill.classList.remove("hidden");
         }
       }
-      if (els.captionSavedPill && data.newFactsCount > 0) {
-        els.captionSavedPill.textContent = `Đã ghi nhớ +${data.newFactsCount} ý mới`;
-        els.captionSavedPill.classList.remove("hidden");
+    } catch {
+    } finally {
+      state.memoryConsolidating = false;
+      if (state.pendingConsolidationPromise === runPromise) {
+        state.pendingConsolidationPromise = null;
       }
     }
-  } catch {
-  } finally {
-    state.memoryConsolidating = false;
-  }
+  })();
+
+  state.pendingConsolidationPromise = runPromise;
+  return runPromise;
 }
 
 function finalizeActiveTurn() {
@@ -508,12 +537,51 @@ function finalizeActiveTurn() {
   consolidateSessionMemory({ force: false });
 }
 
+function extractEventPiece(event) {
+  if (!event || typeof event !== "object") return "";
+  if (typeof event.text === "string") return event.text;
+  if (typeof event.delta === "string") return event.delta;
+  if (event.delta && typeof event.delta.text === "string") return event.delta.text;
+  return "";
+}
+
+function resolveTranscriptRole(event, tid) {
+  const rawSource = String(event.source || event.role || "").trim().toLowerCase();
+  if (rawSource === "user" || rawSource === "input") return "user";
+  if (rawSource === "model" || rawSource === "assistant" || rawSource === "output") return "model";
+  const existingStream = state.transcriptStreams.get(tid);
+  if (existingStream && existingStream.role) return existingStream.role;
+  if (state.activeTurn && state.activeTurn.segments.has(tid)) return state.activeTurn.role;
+  return "model";
+}
+
 function handleTranscriptEvent(event) {
   const et = event && event.event_type;
-  const role = event.source === "user" ? "user" : "model";
-  const tid = String(event.transcript_id || `${role}_0`);
-  const isFinal = event.transcription_type === "final" || et === "output.transcript.stop";
-  const piece = String(event.text ?? event.delta ?? "");
+  const tid = String(event.transcript_id || (event.source ? `${event.source}_0` : "stream_0"));
+  const role = resolveTranscriptRole(event, tid);
+  const piece = extractEventPiece(event);
+  const tType = String(event.transcription_type || "").toLowerCase();
+
+  // Track per-transcript_id stream state because .delta / .stop omit event.source!
+  let stream = state.transcriptStreams.get(tid);
+  if (!stream || et === "output.transcript.start") {
+    stream = { role, finalText: "", interimText: "" };
+    state.transcriptStreams.set(tid, stream);
+  } else {
+    stream.role = role;
+  }
+
+  if (piece) {
+    if (tType === "interim") {
+      stream.interimText = piece;
+    } else {
+      stream.finalText = appendFinalChunk(stream.finalText, piece);
+      stream.interimText = "";
+    }
+  } else if (et === "output.transcript.stop" && stream.interimText && !stream.finalText) {
+    stream.finalText = stream.interimText;
+    stream.interimText = "";
+  }
 
   if (state.activeTurn && state.activeTurn.role !== role) {
     finalizeActiveTurn();
@@ -526,11 +594,19 @@ function handleTranscriptEvent(event) {
     };
   }
 
-  const prevSeg = state.activeTurn.segments.get(tid) || "";
-  const nextSeg = et === "output.transcript.start" && piece
-    ? piece
-    : mergeTranscriptChunk(prevSeg, piece, isFinal);
-  state.activeTurn.segments.set(tid, nextSeg);
+  const streamText = buildStreamDisplayText(stream);
+  if (streamText) {
+    state.activeTurn.segments.set(tid, streamText);
+  }
+
+  if (et === "output.transcript.stop") {
+    state.transcriptStreams.delete(tid);
+    // Persist user speech immediately as soon as the user's transcript stream ends
+    if (role === "user") {
+      finalizeActiveTurn();
+      return;
+    }
+  }
 
   const fullTurnText = joinSegmentsText(state.activeTurn.segments);
   if (!fullTurnText) return;
@@ -602,6 +678,7 @@ function cleanupMediaAndSession({ completeServer = false } = {}) {
   state.clientAi = null;
   state.interactionId = "";
   state.activeSessionLog = null;
+  state.transcriptStreams.clear();
   state.lastConsolidatedTurnCount = 0;
 
   if (sess) {
@@ -712,6 +789,7 @@ async function startConversation() {
   state.userStopping = false;
   state.lastUserLine = "";
   state.activeTurn = null;
+  state.transcriptStreams.clear();
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     setError("Trình duyệt chưa hỗ trợ micro. Trên iPhone, chú cô hãy mở bằng Safari qua địa chỉ HTTPS ạ.");
@@ -743,6 +821,13 @@ async function startConversation() {
   }
 
   try {
+    // Wait briefly if a memory consolidation from the previous call is still finishing
+    if (state.pendingConsolidationPromise) {
+      await Promise.race([
+        state.pendingConsolidationPromise.catch(() => {}),
+        new Promise((r) => setTimeout(r, 2500)),
+      ]);
+    }
     const resp = await fetch("/api/live/session", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },

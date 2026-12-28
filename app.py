@@ -616,6 +616,50 @@ def _parse_json_object_from_text(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _fallback_extract_memory(
+    turns: List[Dict[str, Any]],
+    existing_memory: Dict[str, Any],
+    speaker: str,
+) -> Tuple[Dict[str, Any], int, str]:
+    """Deterministic safety net if the AI extractor is momentarily unavailable."""
+    clean_mem = _sanitize_memory(existing_memory)
+    user_lines = [t.get("text", "").strip() for t in turns if t.get("role") == "user" and len(t.get("text", "").strip()) >= 10]
+    if not user_lines:
+        return clean_mem, 0, ""
+
+    person = speaker if speaker in ("chu_nhi", "co_my") else "family"
+    who_label = "Chú Nhị" if person == "chu_nhi" else ("Cô Mỹ" if person == "co_my" else "Chú Nhị / Cô Mỹ")
+    now_ts = int(time.time())
+    old_norms = {re.sub(r"\s+", " ", f["fact"].lower()).strip(" .,:;") for f in clean_mem["facts"]}
+
+    new_facts = []
+    for line in user_lines[-3:]:
+        fact_txt = _clean_text(f"{who_label} từng chia sẻ: {line}", 220)
+        norm = re.sub(r"\s+", " ", fact_txt.lower()).strip(" .,:;")
+        if norm not in old_norms:
+            new_facts.append(
+                {
+                    "id": f"mem_{secrets.token_hex(4)}",
+                    "person": person,
+                    "category": "story",
+                    "fact": fact_txt,
+                    "updatedAt": now_ts,
+                }
+            )
+            old_norms.add(norm)
+
+    merged = _merge_memory_objects(
+        clean_mem,
+        {
+            "facts": new_facts,
+            "ongoingTopics": [user_lines[-1][:160]],
+            "updatedAt": now_ts,
+        },
+    )
+    summary = _clean_text(" • ".join(user_lines[-2:]), 240)
+    return merged, len(new_facts), summary
+
+
 def _consolidate_memory_with_ai(
     *,
     turns: List[Dict[str, Any]],
@@ -624,10 +668,13 @@ def _consolidate_memory_with_ai(
     speaker: str,
     api_key: str,
 ) -> Tuple[Dict[str, Any], int, str, bool]:
-    """Use Gemini (gemini-helium) to extract durable facts and merge into long-term memory."""
+    """Use Gemini (gemini-helium, fallback gemini-3.5-flash-lite) to extract durable facts and merge into long-term memory."""
     clean_mem = _sanitize_memory(existing_memory)
-    if not turns or not api_key or "your-gemini-api-key" in api_key.lower():
+    if not turns:
         return clean_mem, 0, "", False
+    if not api_key or "your-gemini-api-key" in api_key.lower():
+        fb_mem, fb_cnt, fb_sum = _fallback_extract_memory(turns, clean_mem, speaker)
+        return fb_mem, fb_cnt, fb_sum, False
 
     dialogue_lines = []
     for t in turns[-40:]:
@@ -667,7 +714,7 @@ def _consolidate_memory_with_ai(
         "Bạn là bộ ghi nhớ trí nhớ dài hạn cho ứng dụng trò chuyện cùng người lớn tuổi: "
         "chú Nguyễn Kim Nhĩ (person='chu_nhi') và cô Phan Thị Mỹ (person='co_my'). "
         "Nhiệm vụ: đọc đoạn hội thoại mới, rút ra mọi thông tin quan trọng đáng nhớ để lần sau AI KHÔNG PHẢI HỎI LẠI "
-        "(tuổi/năm sinh, quê quán, nơi ở, sức khỏe/bệnh nền/thuốc men/lịch khám, thói quen sinh hoạt, sở thích ăn uống/giải trí, "
+        "(tuổi/năm sinh, quê quán, nơi ở, sức khỏe/bệnh nền/thuốc men/lịch khám, bữa ăn hôm nay, thói quen sinh hoạt, sở thích ăn uống/giải trí, "
         "tên người thân/con cháu/bạn bè, kỷ niệm, kế hoạch sắp tới), đồng thời gộp gọn gàng với trí nhớ cũ.\n"
         "QUY TẮC BẮT BUỘC:\n"
         "- Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ, không kèm giải thích.\n"
@@ -689,37 +736,40 @@ def _consolidate_memory_with_ai(
         f"Đoạn hội thoại mới cần ghi nhớ:\n{dialogue_text}"
     )
 
-    model = (os.getenv("GEMINI_MEMORY_MODEL") or DEFAULT_MEMORY_MODEL).strip() or DEFAULT_MEMORY_MODEL
-    try:
-        resp = requests.post(
-            f"{GEMINI_API_V1_BASE}/interactions",
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "store": False,
-                "system_instruction": system_prompt,
-                "input": user_input,
-                "generation_config": {
-                    "thinking_level": "minimal",
-                    "temperature": 0.2,
+    primary_model = (os.getenv("GEMINI_MEMORY_MODEL") or DEFAULT_MEMORY_MODEL).strip() or DEFAULT_MEMORY_MODEL
+    candidate_models = [primary_model]
+    if primary_model != "gemini-3.5-flash-lite":
+        candidate_models.append("gemini-3.5-flash-lite")
+
+    parsed = None
+    for model in candidate_models:
+        try:
+            resp = requests.post(
+                f"{GEMINI_API_V1_BASE}/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "store": False,
+                    "system_instruction": system_prompt,
+                    "input": user_input,
                 },
-            },
-            timeout=18,
-        )
-    except requests.RequestException:
-        return clean_mem, 0, "", False
+                timeout=18,
+            )
+        except requests.RequestException:
+            continue
+        if resp.status_code >= 400:
+            continue
+        try:
+            raw_text = _extract_interaction_text(resp.json())
+        except Exception:
+            continue
+        parsed = _parse_json_object_from_text(raw_text)
+        if parsed:
+            break
 
-    if resp.status_code >= 400:
-        return clean_mem, 0, "", False
-
-    try:
-        raw_text = _extract_interaction_text(resp.json())
-    except Exception:
-        return clean_mem, 0, "", False
-
-    parsed = _parse_json_object_from_text(raw_text)
     if not parsed:
-        return clean_mem, 0, "", False
+        fb_mem, fb_cnt, fb_sum = _fallback_extract_memory(turns, clean_mem, speaker)
+        return fb_mem, fb_cnt, fb_sum, False
 
     old_norms = {re.sub(r"\s+", " ", f["fact"].lower()).strip(" .,:;") for f in clean_mem["facts"]}
     ai_mem = _sanitize_memory(
@@ -808,7 +858,7 @@ def build_family_system_instruction(
         )
 
     long_mem_text = _format_long_term_memory_for_prompt(long_term_memory)
-    clean_recent = _clean_text(recent_memory, 2400)
+    clean_recent = _clean_text(recent_memory, 3500)
 
     memory_sections: List[str] = []
     if long_mem_text:
@@ -1158,7 +1208,7 @@ def create_live_session_route():
     client_memory = body.get("longTermMemory") if isinstance(body.get("longTermMemory"), dict) else None
     long_term_memory = _merge_memory_objects(server_memory, client_memory)
 
-    recent_memory = _clean_text(body.get("recentMemory"), 2400)
+    recent_memory = _clean_text(body.get("recentMemory"), 3500)
     if not recent_memory and store.backend != "none":
         recent_sessions = store.list_transcripts(limit=5)
         mem_lines: List[str] = []
@@ -1166,10 +1216,10 @@ def create_live_session_route():
             if rs.get("summary"):
                 mem_lines.append(f"- {rs.get('title') or 'Lần trước'}: {rs['summary']}")
             elif rs.get("turns"):
-                user_snippets = [t["text"] for t in rs["turns"] if t.get("role") == "user"][-3:]
+                user_snippets = [t["text"] for t in rs["turns"] if t.get("role") == "user"][-4:]
                 if user_snippets:
-                    mem_lines.append(f"- {rs.get('title') or 'Lần trước'}: " + " / ".join(user_snippets)[:340])
-        recent_memory = "\n".join(mem_lines)[:2400]
+                    mem_lines.append(f"- {rs.get('title') or 'Lần trước'}: " + " / ".join(user_snippets)[:420])
+        recent_memory = "\n".join(mem_lines)[:3500]
 
     has_memory = bool(long_term_memory.get("facts") or long_term_memory.get("ongoingTopics") or recent_memory)
     system_instruction = build_family_system_instruction(
