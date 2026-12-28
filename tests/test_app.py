@@ -46,6 +46,7 @@ class VoiceCompanionTests(unittest.TestCase):
         self.assertIn("playsinline", html)
         self.assertIn("cfgChuNhiHealth", html)
         self.assertIn("cfgCoMyHealth", html)
+        self.assertIn("familyMemoryList", html)
         self.assertIn("familyTranscriptsList", html)
 
         # Verify every getElementById in static/app.js exists in index.html
@@ -254,6 +255,100 @@ class VoiceCompanionTests(unittest.TestCase):
         self.assertIn("Hay mất ngủ nhẹ", prompt)
         self.assertIn("tỉa cây mai ngoài sân", prompt)
         self.assertIn("OTP", prompt)
+
+    def test_continuous_memory_consolidation_and_anti_reask_prompt(self):
+        # Unauthenticated direct memory read/write requires PIN
+        unauth = self.client.get("/api/family/memory", headers={"Origin": "http://localhost"})
+        self.assertEqual(unauth.status_code, 401)
+
+        # Simulate Gemini Helium extraction response for /v1/interactions
+        consolidate_calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            consolidate_calls.append((url, headers, json))
+            if url == "https://generativelanguage.googleapis.com/v1/interactions":
+                return _FakeResp(
+                    200,
+                    {
+                        "id": "inter_mem_extract_1",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            '{"facts":['
+                                            '{"person":"chu_nhi","category":"routine","fact":"Chú Nhị sống ở Biên Hòa và uống trà mạn lúc 6h sáng mỗi ngày."},'
+                                            '{"person":"co_my","category":"preference","fact":"Cô Mỹ rất thích nấu canh chua cá lóc cho con cháu cuối tuần."}'
+                                            '],"ongoingTopics":["Chủ nhật này con trai tên Hiếu sẽ về nhà ăn cơm."],'
+                                            '"sessionSummary":"Chú Nhị và cô Mỹ kể chuyện sinh hoạt sáng và hẹn cuối tuần Hiếu về."}'
+                                        ),
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if url.endswith("/v1beta/interactions"):
+                return _FakeResp(200, {"id": "inter_live_after_mem"})
+            if url.endswith("/v1beta/interactions/inter_live_after_mem/auth_tokens"):
+                return _FakeResp(200, {"auth_token": "auth_tokens/ephemeral_after_mem"})
+            return _FakeResp(404, {})
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test_secret_api_key_value_123"}), patch.object(
+            voice_app.requests, "post", side_effect=fake_post
+        ):
+            r_cons = self.client.post(
+                "/api/family/memory/consolidate",
+                json={
+                    "sessionUid": "sess_mem_01",
+                    "speaker": "both",
+                    "title": "Trò chuyện sáng",
+                    "turns": [
+                        {"role": "user", "speakerLabel": "Chú Nhị", "text": "Chú ở Biên Hòa, sáng nào 6 giờ chú cũng pha trà mạn."},
+                        {"role": "user", "speakerLabel": "Cô Mỹ", "text": "Cô hay nấu canh chua cá lóc, chủ nhật này Hiếu về ăn cơm."},
+                    ],
+                },
+                headers={"Origin": "http://localhost"},
+            )
+            self.assertEqual(r_cons.status_code, 200)
+            cdata = r_cons.get_json()
+            self.assertTrue(cdata["ok"])
+            self.assertTrue(cdata["aiUsed"])
+            self.assertEqual(cdata["newFactsCount"], 2)
+            self.assertEqual(len(cdata["memory"]["facts"]), 2)
+            self.assertIn("Biên Hòa", cdata["memory"]["facts"][0]["fact"])
+            self.assertEqual(consolidate_calls[0][2]["model"], "gemini-helium")
+
+            # Next live session automatically injects consolidated long-term memory + anti-reask rules
+            r_live = self.client.post(
+                "/api/live/session",
+                json={"speaker": "both"},
+                headers={"Origin": "http://localhost"},
+            )
+            self.assertEqual(r_live.status_code, 200)
+            ldata = r_live.get_json()
+            self.assertIn("không giới thiệu lại như mới quen", ldata["greetingPrompt"])
+            live_prompt = consolidate_calls[1][2]["system_instruction"]
+            self.assertIn("TUYỆT ĐỐI KHÔNG HỎI LẠI", live_prompt)
+            self.assertIn("Chú Nhị sống ở Biên Hòa", live_prompt)
+            self.assertIn("canh chua cá lóc", live_prompt)
+            self.assertIn("Chủ nhật này con trai tên Hiếu sẽ về nhà ăn cơm.", live_prompt)
+
+        # Verify PIN-authenticated family member can read & edit memory
+        with patch.dict(os.environ, {"FAMILY_PIN": "2468"}):
+            pin_r = self.client.post(
+                "/api/family/verify-pin",
+                json={"pin": "2468"},
+                headers={"Origin": "http://localhost"},
+            )
+            self.assertEqual(pin_r.status_code, 200)
+            self.assertEqual(len(pin_r.get_json()["memory"]["facts"]), 2)
+
+        mem_get = self.client.get("/api/family/memory", headers={"Origin": "http://localhost"})
+        self.assertEqual(mem_get.status_code, 200)
+        self.assertEqual(len(mem_get.get_json()["memory"]["facts"]), 2)
 
     def test_cross_origin_rejected(self):
         r = self.client.post(

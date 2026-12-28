@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
   <main class="app-shell">
@@ -121,8 +121,11 @@
       <div id="familyUnlockedWrap" class="hidden">
         <div class="family-tabs" role="tablist" aria-label="Mục hồ sơ gia đình">
           <button id="tabBtnProfile" class="family-tab-btn is-active" type="button" role="tab" aria-selected="true">Hồ sơ Ba Mẹ</button>
+          <button id="tabBtnMemory" class="family-tab-btn" type="button" role="tab" aria-selected="false">
+            Trí nhớ AI (<span id="familyMemoryCount">0</span>)
+          </button>
           <button id="tabBtnTranscripts" class="family-tab-btn" type="button" role="tab" aria-selected="false">
-            Nhật ký đã lưu (<span id="familyTranscriptCount">0</span>)
+            Nhật ký (<span id="familyTranscriptCount">0</span>)
           </button>
         </div>
 
@@ -200,7 +203,34 @@
           <button id="btnSaveFamily" class="primary-btn" type="submit">Lưu hồ sơ ba mẹ</button>
         </form>
 
-        <!-- Tab 2: Saved Conversation Transcripts -->
+        <!-- Tab 2: Continuous AI Long-Term Memory -->
+        <div id="familyMemoryPane" class="memory-pane hidden">
+          <div class="transcripts-head-bar">
+            <p class="modal-hint" style="margin:0;">
+              Trợ lý tự động rút ra và ghi nhớ liên tục mọi thông tin chú Nhị &amp; cô Mỹ đã chia sẻ để lần sau <strong>không cần hỏi lại</strong>. Con cháu có thể xem, thêm hoặc xóa bớt ở đây.
+            </p>
+            <button id="btnClearAllMemory" class="danger-outline-btn" type="button">Xóa trí nhớ</button>
+          </div>
+
+          <form id="memoryAddForm" class="memory-add-form">
+            <select id="memoryPersonSelect" class="field-input memory-person-select" aria-label="Áp dụng cho">
+              <option value="chu_nhi">Chú Nhị</option>
+              <option value="co_my">Cô Mỹ</option>
+              <option value="family">Gia đình</option>
+            </select>
+            <input id="memoryFactInput" class="field-input" type="text" maxlength="220" placeholder="Thêm nhanh điều cần AI nhớ mãi..." required />
+            <button id="btnAddMemoryFact" class="memory-add-btn" type="submit">Thêm</button>
+          </form>
+
+          <div id="memoryTopicsWrap" class="memory-topics-box hidden">
+            <div class="memory-topics-title">Chuyện gần đây / Đang nói dở</div>
+            <ul id="memoryTopicsList" class="memory-topics-list"></ul>
+          </div>
+
+          <div id="familyMemoryList" class="memory-list"></div>
+        </div>
+
+        <!-- Tab 3: Saved Conversation Transcripts -->
         <div id="familyTranscriptsPane" class="transcripts-pane hidden">
           <div class="transcripts-head-bar">
             <p class="modal-hint" style="margin:0;">
@@ -214,6 +244,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=2"></script>
+  <script type="module" src="/static/app.js?v=3"></script>
 </body>
 </html>

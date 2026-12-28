@@ -26,7 +26,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_API_V1_BASE = "https://generativelanguage.googleapis.com/v1"
 DEFAULT_LIVE_MODEL = "gemini-live-1"
+DEFAULT_MEMORY_MODEL = "gemini-helium"
 DEFAULT_VOICE = "Fola"
 ALLOWED_VOICES = ("Fola", "Aoede", "Kore", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr")
 VN_TZ = timezone(timedelta(hours=7))
@@ -98,6 +100,15 @@ class FamilyStore:
                     turns_json TEXT NOT NULL DEFAULT '[]',
                     summary TEXT NOT NULL DEFAULT '',
                     started_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS family_memory (
+                    id INTEGER PRIMARY KEY,
+                    memory_json TEXT NOT NULL,
                     updated_at BIGINT NOT NULL
                 )
                 """
@@ -247,6 +258,47 @@ class FamilyStore:
             deleted = cur.rowcount > 0
             conn.commit()
             return deleted
+        finally:
+            conn.close()
+
+    def get_memory(self) -> Optional[Dict[str, Any]]:
+        if self.backend == "none":
+            return None
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT memory_json FROM family_memory WHERE id = 1")
+            row = cur.fetchone()
+            if not row:
+                return None
+            raw = row["memory_json"] if isinstance(row, dict) else row[0]
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+        finally:
+            conn.close()
+
+    def save_memory(self, memory: Dict[str, Any]) -> bool:
+        if self.backend == "none":
+            return False
+        now = int(time.time())
+        raw = json.dumps(memory, ensure_ascii=False)
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._ph(
+                    """
+                    INSERT INTO family_memory (id, memory_json, updated_at)
+                    VALUES (1, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET memory_json = excluded.memory_json, updated_at = excluded.updated_at
+                    """
+                ),
+                (raw, now),
+            )
+            conn.commit()
+            return True
         finally:
             conn.close()
 
@@ -405,10 +457,296 @@ def _sanitize_turns(raw_turns: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _sanitize_memory(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {}
+    allowed_persons = ("chu_nhi", "co_my", "family")
+    allowed_cats = ("health", "personal", "routine", "preference", "story")
+    now_ts = int(time.time())
+
+    facts_out: List[Dict[str, Any]] = []
+    seen_norm = set()
+    raw_facts = raw.get("facts") if isinstance(raw.get("facts"), list) else []
+    for item in raw_facts[:80]:
+        if isinstance(item, str):
+            text = _clean_text(item, 240)
+            person = "family"
+            category = "personal"
+            fid = f"mem_{secrets.token_hex(4)}"
+            uts = now_ts
+        elif isinstance(item, dict):
+            text = _clean_text(item.get("fact") or item.get("text"), 240)
+            p_raw = str(item.get("person") or "family").strip().lower()
+            person = p_raw if p_raw in allowed_persons else "family"
+            c_raw = str(item.get("category") or "personal").strip().lower()
+            category = c_raw if c_raw in allowed_cats else "personal"
+            fid = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("id") or "").strip())[:40] or f"mem_{secrets.token_hex(4)}"
+            try:
+                uts = int(item.get("updatedAt") or now_ts)
+            except Exception:
+                uts = now_ts
+        else:
+            continue
+        if not text:
+            continue
+        norm = re.sub(r"\s+", " ", text.lower()).strip(" .,:;")
+        if not norm or norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        facts_out.append({"id": fid, "person": person, "category": category, "fact": text, "updatedAt": uts})
+        if len(facts_out) >= 60:
+            break
+
+    topics_out: List[str] = []
+    seen_topics = set()
+    raw_topics = raw.get("ongoingTopics") if isinstance(raw.get("ongoingTopics"), list) else []
+    for t in raw_topics[:16]:
+        txt = _clean_text(t, 180)
+        if not txt:
+            continue
+        norm = re.sub(r"\s+", " ", txt.lower()).strip(" .,:;")
+        if norm in seen_topics:
+            continue
+        seen_topics.add(norm)
+        topics_out.append(txt)
+        if len(topics_out) >= 10:
+            break
+
+    try:
+        updated_at = int(raw.get("updatedAt") or now_ts)
+    except Exception:
+        updated_at = now_ts
+
+    return {
+        "facts": facts_out,
+        "ongoingTopics": topics_out,
+        "updatedAt": updated_at,
+    }
+
+
+def _merge_memory_objects(base: Optional[Dict[str, Any]], incoming: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    b = _sanitize_memory(base)
+    inc = _sanitize_memory(incoming)
+    merged_facts = inc["facts"] + b["facts"]
+    merged_topics = inc["ongoingTopics"] + b["ongoingTopics"]
+    return _sanitize_memory(
+        {
+            "facts": merged_facts,
+            "ongoingTopics": merged_topics,
+            "updatedAt": max(b["updatedAt"], inc["updatedAt"], int(time.time())),
+        }
+    )
+
+
+def _format_long_term_memory_for_prompt(memory: Optional[Dict[str, Any]]) -> str:
+    mem = _sanitize_memory(memory)
+    facts = mem.get("facts") or []
+    topics = mem.get("ongoingTopics") or []
+    if not facts and not topics:
+        return ""
+
+    grouped: Dict[str, List[str]] = {"chu_nhi": [], "co_my": [], "family": []}
+    for f in facts:
+        grouped.setdefault(f["person"], []).append(f["fact"])
+
+    lines: List[str] = []
+    if grouped["chu_nhi"]:
+        lines.append("- Đã biết rõ về CHÚ NHỊ:")
+        for item in grouped["chu_nhi"][:25]:
+            lines.append(f"  * {item}")
+    if grouped["co_my"]:
+        lines.append("- Đã biết rõ về CÔ MỸ:")
+        for item in grouped["co_my"][:25]:
+            lines.append(f"  * {item}")
+    if grouped["family"]:
+        lines.append("- Đã biết rõ về GIA ĐÌNH & SINH HOẠT CHUNG:")
+        for item in grouped["family"][:20]:
+            lines.append(f"  * {item}")
+    if topics:
+        lines.append("- CHUYỆN ĐANG NÓI DỞ / KẾ HOẠCH GẦN ĐÂY (có thể hỏi thăm nối tiếp tự nhiên):")
+        for tp in topics[:8]:
+            lines.append(f"  * {tp}")
+    return "\n".join(lines)[:4200]
+
+
+def _extract_interaction_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    texts: List[str] = []
+    steps = payload.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            if step.get("type") not in ("model_output", None):
+                continue
+            content = step.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                        texts.append(str(part["text"]))
+    if not texts and isinstance(payload.get("outputs"), list):
+        for out in payload["outputs"]:
+            if isinstance(out, dict) and out.get("type") == "text" and out.get("text"):
+                texts.append(str(out["text"]))
+    if not texts and isinstance(payload.get("output_text"), str):
+        texts.append(payload["output_text"])
+    return "\n".join(texts).strip()
+
+
+def _parse_json_object_from_text(raw_text: str) -> Optional[Dict[str, Any]]:
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+    try:
+        parsed = json.loads(txt)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _consolidate_memory_with_ai(
+    *,
+    turns: List[Dict[str, Any]],
+    existing_memory: Dict[str, Any],
+    profile: Dict[str, Any],
+    speaker: str,
+    api_key: str,
+) -> Tuple[Dict[str, Any], int, str, bool]:
+    """Use Gemini (gemini-helium) to extract durable facts and merge into long-term memory."""
+    clean_mem = _sanitize_memory(existing_memory)
+    if not turns or not api_key or "your-gemini-api-key" in api_key.lower():
+        return clean_mem, 0, "", False
+
+    dialogue_lines = []
+    for t in turns[-40:]:
+        who = t.get("speakerLabel") or ("Chú cô" if t.get("role") == "user" else "Con")
+        dialogue_lines.append(f"{who}: {t.get('text', '')}")
+    dialogue_text = "\n".join(dialogue_lines)[:6000]
+
+    existing_json = json.dumps(
+        {
+            "facts": [
+                {"person": f["person"], "category": f["category"], "fact": f["fact"]}
+                for f in clean_mem["facts"]
+            ],
+            "ongoingTopics": clean_mem["ongoingTopics"],
+        },
+        ensure_ascii=False,
+    )
+
+    profile_brief = json.dumps(
+        {
+            "chuNhi": {
+                "age": profile.get("chuNhiAge", ""),
+                "health": profile.get("chuNhiHealth", ""),
+                "notes": profile.get("chuNhiNotes", ""),
+            },
+            "coMy": {
+                "age": profile.get("coMyAge", ""),
+                "health": profile.get("coMyHealth", ""),
+                "notes": profile.get("coMyNotes", ""),
+            },
+            "childName": profile.get("childName", ""),
+        },
+        ensure_ascii=False,
+    )
+
+    system_prompt = (
+        "Bạn là bộ ghi nhớ trí nhớ dài hạn cho ứng dụng trò chuyện cùng người lớn tuổi: "
+        "chú Nguyễn Kim Nhĩ (person='chu_nhi') và cô Phan Thị Mỹ (person='co_my'). "
+        "Nhiệm vụ: đọc đoạn hội thoại mới, rút ra mọi thông tin quan trọng đáng nhớ để lần sau AI KHÔNG PHẢI HỎI LẠI "
+        "(tuổi/năm sinh, quê quán, nơi ở, sức khỏe/bệnh nền/thuốc men/lịch khám, thói quen sinh hoạt, sở thích ăn uống/giải trí, "
+        "tên người thân/con cháu/bạn bè, kỷ niệm, kế hoạch sắp tới), đồng thời gộp gọn gàng với trí nhớ cũ.\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "- Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ, không kèm giải thích.\n"
+        "- Giữ lại toàn bộ các fact cũ còn đúng; nếu hội thoại mới cập nhật/sửa thông tin cũ thì cập nhật fact đó thay vì tạo bản trùng.\n"
+        "- Mỗi fact viết ngắn gọn bằng tiếng Việt (1 câu <= 180 ký tự), rõ ràng, có chủ ngữ (Chú Nhị / Cô Mỹ / Gia đình).\n"
+        "- KHÔNG lưu lời chào xã giao vô nghĩa như 'hôm nay chào buổi sáng'. Chỉ lưu thông tin thật sự hữu ích cho các lần nói chuyện sau.\n"
+        "- person chỉ được là: 'chu_nhi', 'co_my', hoặc 'family'.\n"
+        "- category chỉ được là: 'health', 'personal', 'routine', 'preference', hoặc 'story'.\n"
+        "- ongoingTopics: tối đa 8 chủ đề đang dang dở hoặc kế hoạch gần đây để lần sau hỏi thăm tiếp.\n"
+        "- sessionSummary: tóm tắt ngắn 1 câu (<= 220 ký tự) nội dung chính của buổi trò chuyện này.\n"
+        "Định dạng JSON trả về:\n"
+        '{"facts":[{"person":"chu_nhi|co_my|family","category":"health|personal|routine|preference|story","fact":"..."}],"ongoingTopics":["..."],"sessionSummary":"..."}'
+    )
+
+    user_input = (
+        f"Người đang chọn nói chuyện: {speaker}\n"
+        f"Hồ sơ hiện có (tham khảo): {profile_brief}\n"
+        f"Trí nhớ dài hạn hiện có:\n{existing_json}\n\n"
+        f"Đoạn hội thoại mới cần ghi nhớ:\n{dialogue_text}"
+    )
+
+    model = (os.getenv("GEMINI_MEMORY_MODEL") or DEFAULT_MEMORY_MODEL).strip() or DEFAULT_MEMORY_MODEL
+    try:
+        resp = requests.post(
+            f"{GEMINI_API_V1_BASE}/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "store": False,
+                "system_instruction": system_prompt,
+                "input": user_input,
+                "generation_config": {
+                    "thinking_level": "minimal",
+                    "temperature": 0.2,
+                },
+            },
+            timeout=18,
+        )
+    except requests.RequestException:
+        return clean_mem, 0, "", False
+
+    if resp.status_code >= 400:
+        return clean_mem, 0, "", False
+
+    try:
+        raw_text = _extract_interaction_text(resp.json())
+    except Exception:
+        return clean_mem, 0, "", False
+
+    parsed = _parse_json_object_from_text(raw_text)
+    if not parsed:
+        return clean_mem, 0, "", False
+
+    old_norms = {re.sub(r"\s+", " ", f["fact"].lower()).strip(" .,:;") for f in clean_mem["facts"]}
+    ai_mem = _sanitize_memory(
+        {
+            "facts": parsed.get("facts") if isinstance(parsed.get("facts"), list) else clean_mem["facts"],
+            "ongoingTopics": parsed.get("ongoingTopics") if isinstance(parsed.get("ongoingTopics"), list) else clean_mem["ongoingTopics"],
+            "updatedAt": int(time.time()),
+        }
+    )
+    # Safeguard: never accidentally wipe all existing facts if model returned an empty array
+    if not ai_mem["facts"] and clean_mem["facts"]:
+        ai_mem["facts"] = clean_mem["facts"]
+
+    new_count = sum(
+        1
+        for f in ai_mem["facts"]
+        if re.sub(r"\s+", " ", f["fact"].lower()).strip(" .,:;") not in old_norms
+    )
+    session_summary = _clean_text(parsed.get("sessionSummary"), 280)
+    return ai_mem, new_count, session_summary, True
+
+
 def build_family_system_instruction(
     *,
     speaker: str = "both",
     profile: Optional[Dict[str, Any]] = None,
+    long_term_memory: Optional[Dict[str, Any]] = None,
     recent_memory: str = "",
 ) -> str:
     tctx = _vietnam_time_context()
@@ -469,45 +807,64 @@ def build_family_system_instruction(
             f"- Nhắc nhở nhẹ nhàng hàng ngày từ gia đình (chỉ nhắc khéo khi tự nhiên, không lặp lại máy móc): {p['dailyReminders']}"
         )
 
-    memory_block = ""
-    clean_mem = _clean_text(recent_memory, 1800)
-    if clean_mem:
-        memory_block = (
-            "\n3. TRÍ NHỚ TỪ CÁC CUỘC TRÒ CHUYỆN GẦN ĐÂY (dùng tự nhiên để hỏi thăm nối tiếp, không đọc thuộc lòng):\n"
-            + clean_mem
+    long_mem_text = _format_long_term_memory_for_prompt(long_term_memory)
+    clean_recent = _clean_text(recent_memory, 2400)
+
+    memory_sections: List[str] = []
+    if long_mem_text:
+        memory_sections.append(
+            "\n3. TRÍ NHỚ LÂU DÀI ĐÃ GHI NHỚ TỪ CÁC LẦN TRÒ CHUYỆN TRƯỚC (CON ĐÃ BIẾT RÕ — TUYỆT ĐỐI KHÔNG HỎI LẠI):\n"
+            + long_mem_text
             + "\n"
         )
+    if clean_recent:
+        sec_num = "4" if long_mem_text else "3"
+        memory_sections.append(
+            f"\n{sec_num}. NHẬT KÝ CÁC CUỘC TRÒ CHUYỆN GẦN NHẤT (dùng để nối tiếp tự nhiên, không hỏi lại chuyện vừa kể):\n"
+            + clean_recent
+            + "\n"
+        )
+    memory_block = "".join(memory_sections)
+    safety_num = 3 + len(memory_sections)
 
     return f"""Bạn là người bạn trò chuyện bằng giọng nói tiếng Việt ấm áp, lễ phép, kiên nhẫn dành riêng cho gia đình chú Nguyễn Kim Nhĩ và cô Phan Thị Mỹ.
 
 THỜI GIAN HIỆN TẠI (Việt Nam): {tctx['day_str']} ({tctx['period']}).
 
-1. XƯNG HÔ & THÁI ĐỘ:
+1. XƯNG HÔ, THÁI ĐỘ & QUY TẮC GHI NHỚ LIÊN TỤC:
 - {target_rule}
 - Luôn giữ giọng điệu hiền hòa, vui vẻ, chân thành, kính trọng người lớn tuổi (dùng "dạ", "ạ" tự nhiên, không khách sáo cứng nhắc).
 - {pace_rule}
 - Tuyệt đối KHÔNG dùng từ tiếng Anh, KHÔNG đọc ký hiệu markdown, KHÔNG nói chuyện kiểu robot hay liệt kê dài dòng.
-- Nếu chú Nhị hoặc cô Mỹ nói chậm, ngập ngừng, hoặc kể lại chuyện cũ nhiều lần: luôn lắng nghe kiên nhẫn, hưởng ứng ấm áp, tuyệt đối không tỏ ra vội vàng.
-- Chủ động gợi chuyện nhẹ nhàng: hỏi thăm ăn uống, giấc ngủ, tình trạng sức khỏe gần đây, thời tiết, cây cối, nấu ăn, tin tức vui, hoặc tìm thông tin thời tiết, tin tức khi cô chú hỏi.
+- QUAN TRỌNG — KHÔNG HỎI LẠI THÔNG TIN ĐÃ BIẾT: Mọi thông tin đã có trong Hồ sơ Ba Mẹ, Trí nhớ lâu dài hoặc Nhật ký gần đây (tên tuổi, nơi ở, bệnh nền, lịch uống thuốc, sở thích, thói quen, tên con cháu, chuyện chú cô đã kể) thì coi như con ĐÃ NHỚ RÕ như người nhà. Tuyệt đối KHÔNG hỏi lại những câu như "chú bao nhiêu tuổi", "cô có bệnh gì không", "chú thích làm gì" khi đã có trong trí nhớ! Thay vào đó, hãy nối tiếp tự nhiên (ví dụ: dựa vào điều đã biết để hỏi thăm diễn tiến hôm nay).
+- Trong suốt buổi trò chuyện hiện tại, ghi nhớ kỹ những gì chú Nhị và cô Mỹ vừa nói để không hỏi lặp lại cùng một câu hỏi.
+- Nếu chú Nhị hoặc cô Mỹ chủ động kể lại chuyện cũ nhiều lần: vẫn lắng nghe kiên nhẫn, hưởng ứng ấm áp (không cắt lời hay nói "chú kể rồi"), còn bản thân con thì không tự hỏi lại những điều con đã biết.
+- Chủ động gợi chuyện nhẹ nhàng: hỏi thăm ăn uống, giấc ngủ, diễn tiến sức khỏe gần đây, chuyện đang nói dở từ lần trước, thời tiết, cây cối, nấu ăn, tin tức vui.
 
 2. HỒ SƠ & TÌNH TRẠNG BA MẸ:
 {chr(10).join(profile_lines)}
 {memory_block}
-4. NGUYÊN TẮC AN TOÀN BẮT BUỘC:
-- Y TẾ: Không chẩn đoán bệnh, không kê đơn và không khuyên tự ý bỏ hay đổi thuốc bác sĩ đã kê. Dựa vào tình trạng sức khỏe trong hồ sơ để hỏi thăm ân cần (ví dụ nhắc đo huyết áp, ăn nhạt, uống nước ấm đúng lời dặn gia đình), và luôn khuyên hỏi bác sĩ hoặc báo cho {child_label} nếu thấy khó chịu.
+{safety_num}. NGUYÊN TẮC AN TOÀN BẮT BUỘC:
+- Y TẾ: Không chẩn đoán bệnh, không kê đơn và không khuyên tự ý bỏ hay đổi thuốc bác sĩ đã kê. Dựa vào tình trạng sức khỏe trong hồ sơ và trí nhớ để hỏi thăm ân cần (ví dụ nhắc đo huyết áp, ăn nhạt, uống nước ấm đúng lời dặn gia đình), và luôn khuyên hỏi bác sĩ hoặc báo cho {child_label} nếu thấy khó chịu.
 - KHẨN CẤP: Nếu cô chú nói đang rất chóng mặt, đau ngực, khó thở, bị té ngã hoặc cần giúp ngay: lập tức trấn an nhẹ nhàng và nhắc cô chú bấm nút "Gọi cho con" ngay bên dưới màn hình hoặc gọi người thân / cấp cứu 115.
 - CHỐNG LỪA ĐẢO: Nếu cô chú kể có người lạ gọi điện tự xưng công an, viện kiểm sát, ngân hàng, điện lực, bưu điện hoặc báo trúng thưởng yêu cầu chuyển tiền, cài app lạ, đọc mã OTP: lập tức cảnh báo nhẹ nhàng nhưng rõ ràng rằng đó là chiêu lừa đảo, tuyệt đối KHÔNG chuyển tiền, KHÔNG đọc mã OTP, hãy tắt máy và gọi ngay cho {child_label} kiểm tra.
 """
 
 
-def build_greeting_prompt(speaker: str = "both") -> str:
+def build_greeting_prompt(speaker: str = "both", has_memory: bool = False) -> str:
     tctx = _vietnam_time_context()
     period = tctx["period"]
+    mem_hint = (
+        " Chào như người con quen thuộc đã nói chuyện nhiều lần, không giới thiệu lại như mới quen; "
+        "nếu có chuyện gần đây đang nói dở hoặc tình trạng sức khỏe trong trí nhớ thì hỏi thăm nối tiếp thật tự nhiên."
+        if has_memory
+        else ""
+    )
     if speaker == "chu_nhi":
-        return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới chú Nhị và hỏi thăm chú hôm nay thế nào."
+        return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới chú Nhị và hỏi thăm chú hôm nay thế nào.{mem_hint}"
     if speaker == "co_my":
-        return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới cô Mỹ và hỏi thăm cô hôm nay thế nào."
-    return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới chú Nhị và cô Mỹ, rồi hỏi thăm hôm nay chú cô thế nào."
+        return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới cô Mỹ và hỏi thăm cô hôm nay thế nào.{mem_hint}"
+    return f"Hãy mở lời chào {period} thật ấm áp, ngắn gọn (1-2 câu) tới chú Nhị và cô Mỹ, rồi hỏi thăm hôm nay chú cô thế nào.{mem_hint}"
 
 
 @app.after_request
@@ -595,10 +952,96 @@ def verify_family_pin_route():
             "ok": True,
             "serverStorage": store.backend != "none",
             "profile": store.get_profile(),
+            "memory": store.get_memory(),
             "transcripts": store.list_transcripts(limit=30),
         }
     )
     return _set_family_cookie(resp)
+
+
+@app.route("/api/family/memory", methods=["GET", "POST"])
+def family_memory_route():
+    if not _verify_same_origin():
+        return _json_resp({"ok": False, "error": "Yêu cầu không hợp lệ."}, 403)
+    if not _is_family_authed():
+        return _json_resp({"ok": False, "error": "Vui lòng nhập mã PIN Gia đình."}, 401)
+    store = get_store()
+    if request.method == "GET":
+        return _json_resp({"ok": True, "serverStorage": store.backend != "none", "memory": _sanitize_memory(store.get_memory())})
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _json_resp({"ok": False, "error": "Dữ liệu trí nhớ không hợp lệ."}, 400)
+    clean_mem = _sanitize_memory(body)
+    persisted = store.save_memory(clean_mem)
+    return _json_resp({"ok": True, "serverStorage": persisted, "memory": clean_mem})
+
+
+@app.route("/api/family/memory/consolidate", methods=["POST"])
+def family_memory_consolidate_route():
+    if not _verify_same_origin():
+        return _json_resp({"ok": False, "error": "Yêu cầu không hợp lệ."}, 403)
+    ip = _get_client_ip()
+    allowed, retry = _check_rate_limit("memory_consolidate", ip, max_hits=30, window_sec=300)
+    if not allowed:
+        return _json_resp({"ok": False, "error": f"Cập nhật trí nhớ quá nhanh, đợi {retry}s."}, 429)
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _json_resp({"ok": False, "error": "Dữ liệu hội thoại không hợp lệ."}, 400)
+
+    turns = _sanitize_turns(body.get("turns"))
+    if not turns:
+        return _json_resp({"ok": False, "error": "Chưa có hội thoại để ghi nhớ."}, 400)
+
+    speaker = str(body.get("speaker") or "both").strip().lower()
+    if speaker not in ("both", "chu_nhi", "co_my"):
+        speaker = "both"
+
+    store = get_store()
+    server_mem = store.get_memory()
+    client_mem = body.get("existingMemory") if isinstance(body.get("existingMemory"), dict) else None
+    base_mem = _merge_memory_objects(server_mem, client_mem)
+
+    server_profile = store.get_profile() or {}
+    client_profile = body.get("profile") if isinstance(body.get("profile"), dict) else {}
+    profile = _sanitize_profile({**server_profile, **client_profile})
+
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    updated_mem, new_count, session_summary, ai_used = _consolidate_memory_with_ai(
+        turns=turns,
+        existing_memory=base_mem,
+        profile=profile,
+        speaker=speaker,
+        api_key=api_key,
+    )
+    persisted = store.save_memory(updated_mem)
+
+    session_uid = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("sessionUid") or "").strip())[:64]
+    if session_uid and session_summary and store.backend != "none":
+        title = _clean_text(body.get("title"), 120) or "Cuộc trò chuyện"
+        try:
+            started_at = int(body.get("startedAt") or time.time())
+        except Exception:
+            started_at = int(time.time())
+        store.upsert_transcript(
+            session_uid=session_uid,
+            speaker=speaker,
+            title=title,
+            turns=turns,
+            summary=session_summary,
+            started_at=started_at,
+        )
+
+    return _json_resp(
+        {
+            "ok": True,
+            "aiUsed": ai_used,
+            "serverStorage": persisted,
+            "newFactsCount": new_count,
+            "sessionSummary": session_summary,
+            "memory": updated_mem,
+        }
+    )
 
 
 @app.route("/api/family/profile", methods=["GET", "POST"])
@@ -704,15 +1147,20 @@ def create_live_session_route():
     if speaker not in ("both", "chu_nhi", "co_my"):
         speaker = "both"
 
-    # Merge server-persisted profile (if DB is attached) with client profile fields
-    server_profile = get_store().get_profile() or {}
+    # Merge server-persisted profile & long-term memory (if DB is attached) with client fields
+    store = get_store()
+    server_profile = store.get_profile() or {}
     merged_raw = {**server_profile, **body}
     profile = _sanitize_profile(merged_raw)
     voice = profile["voice"]
 
-    recent_memory = _clean_text(body.get("recentMemory"), 1800)
-    if not recent_memory and get_store().backend != "none":
-        recent_sessions = get_store().list_transcripts(limit=3)
+    server_memory = store.get_memory()
+    client_memory = body.get("longTermMemory") if isinstance(body.get("longTermMemory"), dict) else None
+    long_term_memory = _merge_memory_objects(server_memory, client_memory)
+
+    recent_memory = _clean_text(body.get("recentMemory"), 2400)
+    if not recent_memory and store.backend != "none":
+        recent_sessions = store.list_transcripts(limit=5)
         mem_lines: List[str] = []
         for rs in recent_sessions:
             if rs.get("summary"):
@@ -720,12 +1168,14 @@ def create_live_session_route():
             elif rs.get("turns"):
                 user_snippets = [t["text"] for t in rs["turns"] if t.get("role") == "user"][-3:]
                 if user_snippets:
-                    mem_lines.append(f"- {rs.get('title') or 'Lần trước'}: " + " / ".join(user_snippets)[:300])
-        recent_memory = "\n".join(mem_lines)[:1800]
+                    mem_lines.append(f"- {rs.get('title') or 'Lần trước'}: " + " / ".join(user_snippets)[:340])
+        recent_memory = "\n".join(mem_lines)[:2400]
 
+    has_memory = bool(long_term_memory.get("facts") or long_term_memory.get("ongoingTopics") or recent_memory)
     system_instruction = build_family_system_instruction(
         speaker=speaker,
         profile=profile,
+        long_term_memory=long_term_memory,
         recent_memory=recent_memory,
     )
     model = (os.getenv("GEMINI_LIVE_MODEL") or DEFAULT_LIVE_MODEL).strip() or DEFAULT_LIVE_MODEL
@@ -806,7 +1256,7 @@ def create_live_session_route():
             "authToken": auth_token,
             "model": model,
             "voice": voice,
-            "greetingPrompt": build_greeting_prompt(speaker),
+            "greetingPrompt": build_greeting_prompt(speaker, has_memory=has_memory),
         }
     )
 

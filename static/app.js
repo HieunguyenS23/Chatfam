@@ -2,6 +2,7 @@ import { GoogleGenAI, InteractionWebRTCTransport } from "https://esm.sh/@google/
 
 const STORAGE_KEY_FAMILY = "tcgd_family_prefs_v2";
 const STORAGE_KEY_TRANSCRIPTS = "tcgd_saved_transcripts_v1";
+const STORAGE_KEY_MEMORY = "tcgd_long_term_memory_v1";
 
 const els = {
   greetingSub: document.getElementById("greetingSub"),
@@ -33,6 +34,8 @@ const els = {
   familyPinError: document.getElementById("familyPinError"),
   familyUnlockedWrap: document.getElementById("familyUnlockedWrap"),
   tabBtnProfile: document.getElementById("tabBtnProfile"),
+  tabBtnMemory: document.getElementById("tabBtnMemory"),
+  familyMemoryCount: document.getElementById("familyMemoryCount"),
   tabBtnTranscripts: document.getElementById("tabBtnTranscripts"),
   familyTranscriptCount: document.getElementById("familyTranscriptCount"),
   familySettingsForm: document.getElementById("familySettingsForm"),
@@ -48,6 +51,15 @@ const els = {
   cfgSpeed: document.getElementById("cfgSpeed"),
   cfgReminders: document.getElementById("cfgReminders"),
   familySaveStatus: document.getElementById("familySaveStatus"),
+  familyMemoryPane: document.getElementById("familyMemoryPane"),
+  btnClearAllMemory: document.getElementById("btnClearAllMemory"),
+  memoryAddForm: document.getElementById("memoryAddForm"),
+  memoryPersonSelect: document.getElementById("memoryPersonSelect"),
+  memoryFactInput: document.getElementById("memoryFactInput"),
+  btnAddMemoryFact: document.getElementById("btnAddMemoryFact"),
+  memoryTopicsWrap: document.getElementById("memoryTopicsWrap"),
+  memoryTopicsList: document.getElementById("memoryTopicsList"),
+  familyMemoryList: document.getElementById("familyMemoryList"),
   familyTranscriptsPane: document.getElementById("familyTranscriptsPane"),
   btnClearAllTranscripts: document.getElementById("btnClearAllTranscripts"),
   familyTranscriptsList: document.getElementById("familyTranscriptsList"),
@@ -79,6 +91,13 @@ const state = {
     dailyReminders: "",
   },
   savedTranscripts: [],
+  longTermMemory: {
+    facts: [],
+    ongoingTopics: [],
+    updatedAt: 0,
+  },
+  memoryConsolidating: false,
+  lastConsolidatedTurnCount: 0,
   activeSessionLog: null, // { sessionUid, speaker, title, startedAt, turns: [] }
   activeTurn: null, // { role: 'user'|'model', segments: Map<string, string>, startedAt }
   lastUserLine: "",
@@ -109,6 +128,19 @@ function loadLocalData() {
       }
     }
   } catch {}
+  try {
+    const rawM = localStorage.getItem(STORAGE_KEY_MEMORY);
+    if (rawM) {
+      const parsedM = JSON.parse(rawM);
+      if (parsedM && typeof parsedM === "object") {
+        state.longTermMemory = {
+          facts: Array.isArray(parsedM.facts) ? parsedM.facts.slice(0, 60) : [],
+          ongoingTopics: Array.isArray(parsedM.ongoingTopics) ? parsedM.ongoingTopics.slice(0, 10) : [],
+          updatedAt: Number(parsedM.updatedAt) || 0,
+        };
+      }
+    }
+  } catch {}
 }
 
 function saveLocalPrefs() {
@@ -121,6 +153,49 @@ function saveLocalTranscripts() {
   try {
     localStorage.setItem(STORAGE_KEY_TRANSCRIPTS, JSON.stringify(state.savedTranscripts.slice(0, 30)));
   } catch {}
+}
+
+function saveLocalMemory() {
+  try {
+    localStorage.setItem(STORAGE_KEY_MEMORY, JSON.stringify(state.longTermMemory));
+  } catch {}
+  if (els.familyMemoryCount) {
+    els.familyMemoryCount.textContent = String((state.longTermMemory.facts || []).length);
+  }
+}
+
+function mergeLongTermMemory(incoming) {
+  if (!incoming || typeof incoming !== "object") return;
+  const incFacts = Array.isArray(incoming.facts) ? incoming.facts : [];
+  const curFacts = Array.isArray(state.longTermMemory.facts) ? state.longTermMemory.facts : [];
+  const seen = new Set();
+  const mergedFacts = [];
+  for (const f of [...incFacts, ...curFacts]) {
+    if (!f || !f.fact) continue;
+    const norm = String(f.fact).toLowerCase().replace(/\s+/g, " ").trim();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    mergedFacts.push(f);
+    if (mergedFacts.length >= 60) break;
+  }
+  const incTopics = Array.isArray(incoming.ongoingTopics) ? incoming.ongoingTopics : [];
+  const curTopics = Array.isArray(state.longTermMemory.ongoingTopics) ? state.longTermMemory.ongoingTopics : [];
+  const seenT = new Set();
+  const mergedTopics = [];
+  for (const t of [...incTopics, ...curTopics]) {
+    const clean = String(t || "").trim();
+    const norm = clean.toLowerCase().replace(/\s+/g, " ");
+    if (!norm || seenT.has(norm)) continue;
+    seenT.add(norm);
+    mergedTopics.push(clean);
+    if (mergedTopics.length >= 10) break;
+  }
+  state.longTermMemory = {
+    facts: mergedFacts,
+    ongoingTopics: mergedTopics,
+    updatedAt: Math.max(Number(incoming.updatedAt) || 0, Number(state.longTermMemory.updatedAt) || 0, Math.floor(Date.now() / 1000)),
+  };
+  saveLocalMemory();
 }
 
 function getEffectiveChildPhone() {
@@ -151,21 +226,22 @@ function formatDateTimeVi(unixSec) {
 }
 
 function buildRecentMemoryForPrompt() {
-  const recent = (state.savedTranscripts || []).slice(0, 3);
+  const recent = (state.savedTranscripts || []).slice(0, 5);
   if (!recent.length) return "";
   const lines = [];
   recent.forEach((sess) => {
     const turns = Array.isArray(sess.turns) ? sess.turns : [];
-    const userLines = turns.filter((t) => t.role === "user").map((t) => t.text).slice(-3);
+    const userLines = turns.filter((t) => t.role === "user").map((t) => t.text).slice(-4);
     const modelLines = turns.filter((t) => t.role === "model").map((t) => t.text).slice(-2);
     const parts = [];
+    if (sess.summary) parts.push(`Tóm tắt: ${sess.summary}`);
     if (userLines.length) parts.push(`${getSpeakerLabel(sess.speaker)} chia sẻ: ${userLines.join(" / ")}`);
     if (modelLines.length) parts.push(`Con đã trao đổi: ${modelLines[modelLines.length - 1]}`);
     if (parts.length) {
       lines.push(`- [${sess.title || formatDateTimeVi(sess.startedAt)}] ${parts.join(" | ").slice(0, 480)}`);
     }
   });
-  return lines.join("\n").slice(0, 1750);
+  return lines.join("\n").slice(0, 2350);
 }
 
 function renderGreetingAndPhone() {
@@ -316,6 +392,9 @@ function persistActiveSessionLog() {
   const rest = state.savedTranscripts.filter((s) => s.sessionUid !== record.sessionUid);
   state.savedTranscripts = [record, ...rest].slice(0, 30);
   saveLocalTranscripts();
+  if (els.familyMemoryCount) {
+    els.familyMemoryCount.textContent = String((state.longTermMemory.facts || []).length);
+  }
   if (els.familyTranscriptCount) {
     els.familyTranscriptCount.textContent = String(state.savedTranscripts.length);
   }
@@ -325,7 +404,70 @@ function persistActiveSessionLog() {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(record),
+    keepalive: true,
   }).catch(() => {});
+}
+
+async function consolidateSessionMemory({ force = false, keepalive = false, logSnapshot = null } = {}) {
+  const log = logSnapshot || state.activeSessionLog;
+  if (!log || !Array.isArray(log.turns) || !log.turns.length) return;
+
+  const totalTurns = log.turns.length;
+  const userTurnCount = log.turns.filter((t) => t.role === "user").length;
+  if (userTurnCount === 0) return;
+  if (!force) {
+    if (state.memoryConsolidating) return;
+    // Continuously consolidate every 2+ new turns during a conversation
+    if (totalTurns - state.lastConsolidatedTurnCount < 2) return;
+  } else if (totalTurns <= state.lastConsolidatedTurnCount && !keepalive) {
+    return;
+  }
+
+  state.memoryConsolidating = true;
+  state.lastConsolidatedTurnCount = totalTurns;
+
+  const payload = {
+    sessionUid: log.sessionUid,
+    speaker: log.speaker,
+    title: log.title,
+    startedAt: log.startedAt,
+    turns: log.turns.slice(-40),
+    existingMemory: state.longTermMemory,
+    profile: state.prefs,
+  };
+
+  try {
+    const resp = await fetch("/api/family/memory/consolidate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: Boolean(keepalive),
+    });
+    if (keepalive) return;
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data && data.ok && data.memory) {
+      state.longTermMemory = {
+        facts: Array.isArray(data.memory.facts) ? data.memory.facts : state.longTermMemory.facts,
+        ongoingTopics: Array.isArray(data.memory.ongoingTopics) ? data.memory.ongoingTopics : state.longTermMemory.ongoingTopics,
+        updatedAt: Number(data.memory.updatedAt) || Math.floor(Date.now() / 1000),
+      };
+      saveLocalMemory();
+      if (data.sessionSummary) {
+        const idx = state.savedTranscripts.findIndex((s) => s.sessionUid === log.sessionUid);
+        if (idx >= 0) {
+          state.savedTranscripts[idx] = { ...state.savedTranscripts[idx], summary: data.sessionSummary };
+          saveLocalTranscripts();
+        }
+      }
+      if (els.captionSavedPill && data.newFactsCount > 0) {
+        els.captionSavedPill.textContent = `Đã ghi nhớ +${data.newFactsCount} ý mới`;
+        els.captionSavedPill.classList.remove("hidden");
+      }
+    }
+  } catch {
+  } finally {
+    state.memoryConsolidating = false;
+  }
 }
 
 function finalizeActiveTurn() {
@@ -354,6 +496,7 @@ function finalizeActiveTurn() {
   }
 
   persistActiveSessionLog();
+  if (els.captionSavedPill) els.captionSavedPill.textContent = "Đã lưu vào hồ sơ";
   renderLiveCaption({
     roleLabel: role === "user" ? `${speakerLabel} nói` : "Con trả lời",
     text: fullText,
@@ -361,6 +504,8 @@ function finalizeActiveTurn() {
     showPrev: role === "model",
     saved: true,
   });
+  // Continuously consolidate durable memory every few turns in background
+  consolidateSessionMemory({ force: false });
 }
 
 function handleTranscriptEvent(event) {
@@ -446,11 +591,18 @@ function unlockIosAudioElement() {
 
 function cleanupMediaAndSession({ completeServer = false } = {}) {
   finalizeActiveTurn();
+  const finalLogSnapshot = state.activeSessionLog
+    ? { ...state.activeSessionLog, turns: [...(state.activeSessionLog.turns || [])] }
+    : null;
+  if (finalLogSnapshot && finalLogSnapshot.turns.length) {
+    consolidateSessionMemory({ force: true, logSnapshot: finalLogSnapshot });
+  }
   const sess = state.session;
   state.session = null;
   state.clientAi = null;
   state.interactionId = "";
   state.activeSessionLog = null;
+  state.lastConsolidatedTurnCount = 0;
 
   if (sess) {
     try {
@@ -606,6 +758,7 @@ async function startConversation() {
         coMyNotes: state.prefs.coMyNotes || "",
         dailyReminders: state.prefs.dailyReminders || "",
         childName: getEffectiveChildName(),
+        longTermMemory: state.longTermMemory,
         recentMemory: buildRecentMemoryForPrompt(),
       }),
     });
@@ -635,6 +788,7 @@ async function startConversation() {
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
+    state.lastConsolidatedTurnCount = 0;
     state.activeSessionLog = {
       sessionUid: `sess_${nowSec}_${Math.random().toString(36).slice(2, 7)}`,
       speaker: state.speaker,
@@ -684,21 +838,112 @@ function stopConversation() {
 /* ---------- Family Profile & Transcripts Modal ---------- */
 
 function switchFamilyTab(tabName) {
-  const isProfile = tabName !== "transcripts";
+  const isProfile = tabName === "profile";
+  const isMemory = tabName === "memory";
+  const isTranscripts = tabName === "transcripts";
+
   if (els.tabBtnProfile) {
     els.tabBtnProfile.classList.toggle("is-active", isProfile);
     els.tabBtnProfile.setAttribute("aria-selected", isProfile ? "true" : "false");
   }
+  if (els.tabBtnMemory) {
+    els.tabBtnMemory.classList.toggle("is-active", isMemory);
+    els.tabBtnMemory.setAttribute("aria-selected", isMemory ? "true" : "false");
+  }
   if (els.tabBtnTranscripts) {
-    els.tabBtnTranscripts.classList.toggle("is-active", !isProfile);
-    els.tabBtnTranscripts.setAttribute("aria-selected", !isProfile ? "true" : "false");
+    els.tabBtnTranscripts.classList.toggle("is-active", isTranscripts);
+    els.tabBtnTranscripts.setAttribute("aria-selected", isTranscripts ? "true" : "false");
   }
   if (els.familySettingsForm) els.familySettingsForm.classList.toggle("hidden", !isProfile);
-  if (els.familyTranscriptsPane) els.familyTranscriptsPane.classList.toggle("hidden", isProfile);
-  if (!isProfile) renderSavedTranscriptsList();
+  if (els.familyMemoryPane) els.familyMemoryPane.classList.toggle("hidden", !isMemory);
+  if (els.familyTranscriptsPane) els.familyTranscriptsPane.classList.toggle("hidden", !isTranscripts);
+  if (isMemory) renderLongTermMemoryList();
+  if (isTranscripts) renderSavedTranscriptsList();
+}
+
+function getPersonBadgeInfo(person) {
+  if (person === "chu_nhi") return { label: "Chú Nhị", cls: "is-chu-nhi" };
+  if (person === "co_my") return { label: "Cô Mỹ", cls: "is-co-my" };
+  return { label: "Gia đình", cls: "is-family" };
+}
+
+function syncMemoryToServer() {
+  fetch("/api/family/memory", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(state.longTermMemory),
+  }).catch(() => {});
+}
+
+function renderLongTermMemoryList() {
+  const facts = Array.isArray(state.longTermMemory.facts) ? state.longTermMemory.facts : [];
+  const topics = Array.isArray(state.longTermMemory.ongoingTopics) ? state.longTermMemory.ongoingTopics : [];
+
+  if (els.familyMemoryCount) {
+    els.familyMemoryCount.textContent = String(facts.length);
+  }
+  if (els.memoryTopicsWrap && els.memoryTopicsList) {
+    els.memoryTopicsList.textContent = "";
+    els.memoryTopicsWrap.classList.toggle("hidden", topics.length === 0);
+    topics.forEach((tp) => {
+      const li = document.createElement("li");
+      li.textContent = tp;
+      els.memoryTopicsList.appendChild(li);
+    });
+  }
+  if (!els.familyMemoryList) return;
+  els.familyMemoryList.textContent = "";
+
+  if (!facts.length) {
+    const empty = document.createElement("div");
+    empty.className = "transcript-empty";
+    empty.textContent =
+      "Chưa có ghi nhớ tự động nào. Khi chú Nhị & cô Mỹ trò chuyện, trợ lý sẽ tự rút ra thông tin quan trọng và lưu ở đây để lần sau không hỏi lại.";
+    els.familyMemoryList.appendChild(empty);
+    return;
+  }
+
+  facts.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "memory-fact-item";
+
+    const body = document.createElement("div");
+    body.className = "memory-fact-body";
+
+    const badge = document.createElement("span");
+    const info = getPersonBadgeInfo(item.person);
+    badge.className = `memory-badge ${info.cls}`;
+    badge.textContent = info.label;
+
+    const text = document.createElement("div");
+    text.className = "memory-fact-text";
+    text.textContent = item.fact;
+
+    body.appendChild(badge);
+    body.appendChild(text);
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "mini-btn is-del";
+    btnDel.textContent = "Xóa";
+    btnDel.addEventListener("click", () => {
+      state.longTermMemory.facts = state.longTermMemory.facts.filter((f) => f.id !== item.id && f.fact !== item.fact);
+      state.longTermMemory.updatedAt = Math.floor(Date.now() / 1000);
+      saveLocalMemory();
+      syncMemoryToServer();
+      renderLongTermMemoryList();
+    });
+
+    row.appendChild(body);
+    row.appendChild(btnDel);
+    els.familyMemoryList.appendChild(row);
+  });
 }
 
 function renderSavedTranscriptsList() {
+  if (els.familyMemoryCount) {
+    els.familyMemoryCount.textContent = String((state.longTermMemory.facts || []).length);
+  }
   if (els.familyTranscriptCount) {
     els.familyTranscriptCount.textContent = String(state.savedTranscripts.length);
   }
@@ -828,6 +1073,9 @@ function populateFamilyForm() {
       els.cfgVoice.appendChild(opt);
     });
   }
+  if (els.familyMemoryCount) {
+    els.familyMemoryCount.textContent = String((state.longTermMemory.facts || []).length);
+  }
   if (els.familyTranscriptCount) {
     els.familyTranscriptCount.textContent = String(state.savedTranscripts.length);
   }
@@ -879,7 +1127,40 @@ if (els.familyModal) {
   });
 }
 if (els.tabBtnProfile) els.tabBtnProfile.addEventListener("click", () => switchFamilyTab("profile"));
+if (els.tabBtnMemory) els.tabBtnMemory.addEventListener("click", () => switchFamilyTab("memory"));
 if (els.tabBtnTranscripts) els.tabBtnTranscripts.addEventListener("click", () => switchFamilyTab("transcripts"));
+
+if (els.memoryAddForm) {
+  els.memoryAddForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fact = (els.memoryFactInput ? els.memoryFactInput.value : "").trim().slice(0, 220);
+    if (!fact) return;
+    const person = (els.memoryPersonSelect ? els.memoryPersonSelect.value : "family") || "family";
+    const newFact = {
+      id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      person,
+      category: "personal",
+      fact,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+    mergeLongTermMemory({ facts: [newFact], ongoingTopics: state.longTermMemory.ongoingTopics });
+    syncMemoryToServer();
+    if (els.memoryFactInput) els.memoryFactInput.value = "";
+    renderLongTermMemoryList();
+  });
+}
+
+if (els.btnClearAllMemory) {
+  els.btnClearAllMemory.addEventListener("click", () => {
+    const count = (state.longTermMemory.facts || []).length + (state.longTermMemory.ongoingTopics || []).length;
+    if (!count) return;
+    if (!window.confirm("Xóa toàn bộ trí nhớ tự động đã học của trợ lý?")) return;
+    state.longTermMemory = { facts: [], ongoingTopics: [], updatedAt: Math.floor(Date.now() / 1000) };
+    saveLocalMemory();
+    syncMemoryToServer();
+    renderLongTermMemoryList();
+  });
+}
 
 if (els.btnClearAllTranscripts) {
   els.btnClearAllTranscripts.addEventListener("click", () => {
@@ -917,6 +1198,9 @@ if (els.familyPinForm) {
       if (data.profile && typeof data.profile === "object") {
         state.prefs = { ...state.prefs, ...data.profile };
         saveLocalPrefs();
+      }
+      if (data.memory && typeof data.memory === "object") {
+        mergeLongTermMemory(data.memory);
       }
       if (Array.isArray(data.transcripts)) {
         mergeServerTranscripts(data.transcripts);
@@ -971,6 +1255,14 @@ if (els.familySettingsForm) {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && (state.mode === "listening" || state.mode === "speaking")) {
     acquireWakeLock();
+  }
+});
+
+// Ensure memory & transcript are still consolidated if Safari is closed/backgrounded mid-chat
+window.addEventListener("pagehide", () => {
+  if (state.activeTurn) finalizeActiveTurn();
+  if (state.activeSessionLog && state.activeSessionLog.turns && state.activeSessionLog.turns.length) {
+    consolidateSessionMemory({ force: true, keepalive: true, logSnapshot: state.activeSessionLog });
   }
 });
 
